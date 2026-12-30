@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "codex_readaloud": {
+      "command": "node",
+      "args": ["./server/readaloud-server.cjs"],
+      "cwd": ".",
+      "env_vars": ["CODEX_READALOUD_HOME", "CODEX_READALOUD_PYTHON", "CODEX_READALOUD_FFMPEG", "LOCALAPPDATA", "USERPROFILE", "PATH"],
+      "startup_timeout_sec": 12,
+      "tool_timeout_sec": 35
+    }
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "name": "codex-readaloud",
+  "version": "0.1.0",
+  "description": "把 Codex 新回复随生成进度逐句朗读。高质量神经音色，可选女声、男声、东北话、陕西话、粤语和台湾腔。",
+  "author": { "name": "小黑喵工作室" },
+  "license": "MIT",
+  "keywords": ["read-aloud", "tts", "朗读", "语音", "男声", "女声", "方言"],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "Codex 朗读",
+    "shortDescription": "回复随生成进度朗读，音色可选。",
+    "longDescription": "独立插件「Codex 朗读」：新回复生成到哪里就逐句念到哪里，不读历史消息、提问和工具步骤，代码块自动略过。内置高质量神经音色，可选晓晓/晓伊女声、云希/云扬/云健/云夏男声，以及东北话、陕西话、粤语和台湾腔。",
+    "developerName": "小黑喵工作室",
+    "category": "Productivity",
+    "capabilities": ["Interactive", "Read", "Write"],
+    "composerIcon": "./assets/icon.png",
+    "logo": "./assets/icon.png",
+    "defaultPrompt": ["开启朗读，用云希的声音", "换成女声", "用东北话读给我听"],
+    "brandColor": "#4BB6E8",
+    "screenshots": []
+  }
+}
