@@ -55,14 +55,14 @@ $listItemCond = New-Object System.Windows.Automation.PropertyCondition($UIA::Con
 $readCond = [System.Windows.Automation.OrCondition]::new([System.Windows.Automation.Condition[]]@($textCond, $listItemCond))
 $script:walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
 $script:lastDocName = '__init__'
-function Test-InTranscript($el) {
+function Get-TranscriptAncestor($el) {
   $cur = $el
   for ($d = 0; $d -lt 7 -and $null -ne $cur; $d++) {
     try { $cls = [string]$cur.Current.ClassName } catch { break }
-    if ($cls -match 'thread-scroll-container') { return $true }
+    if ($cls -match 'thread-scroll-container') { return $cur }
     try { if ($cur.Current.AutomationId -eq 'root') { break }; $cur = $script:walker.GetParent($cur) } catch { break }
   }
-  return $false
+  return $null
 }
 $script:PlayerScript = if ($PlayerScript) { $PlayerScript } else { Join-Path $PSScriptRoot 'edge_player.py' }
 $script:PythonExe = if ($PythonExe) { $PythonExe } elseif ($env:CODEX_READALOUD_PYTHON) { $env:CODEX_READALOUD_PYTHON } else { Join-Path $env:LOCALAPPDATA 'CodexReadAloud\tts-venv\Scripts\python.exe' }
@@ -186,90 +186,83 @@ function Pump-Stream($st, [bool]$force) {
   }
   $st.pending = $p
 }
-$script:baseline = $null
-$script:streams = New-Object System.Collections.ArrayList
-$script:finished = New-Object System.Collections.ArrayList
-$script:anchor = $null
-function Reset-Reader { $script:baseline = $null; $script:streams.Clear(); $script:finished.Clear(); $script:anchor = $null }
-function Finish-Stream($st, [bool]$force) {
-  if ($st.done) { return }
-  Pump-Stream $st $force
-  $st.done = $true
-  if ($st.text) { [void]$script:finished.Add([string]$st.text); while ($script:finished.Count -gt 24) { $script:finished.RemoveAt(0) } }
-  Log-Msg ("stream finish chars=" + ([string]$st.text).Length + " emitted=" + $st.emittedAny)
+$script:lastTurnKey = ''
+$script:answerText = ''
+$script:turnDone = $true
+$script:lastGrow = [int64]0
+$script:replyStream = @{ pending = ''; emittedAny = $false; done = $false }
+function Reset-Reader {
+  $script:lastTurnKey = ''; $script:answerText = ''; $script:turnDone = $true; $script:lastGrow = [int64]0
+  $script:replyStream = @{ pending = ''; emittedAny = $false; done = $false }
 }
-function Is-UiLabel([string]$t) {
-  $t = $t.Trim(); if (-not $t) { return $true }
-  if ($t -match '^\d{1,2}:\d{2}$') { return $true }
-  if ($t -match '^(你说|You said)[：:]?$') { return $true }
-  if ($t -match '^(已运行|已查看|正在执行|正在思考|正在处理|最新一条回复|复制消息|更多操作|加载中|思考中|运行中|正在生成|已完成|已停止|用时|已用时|完全访问|添加文件等内容|通知|复制)') { return $true }
-  if ($t.Length -lt 40 -and $t -match '^(DeepSeek|GPT|Codex|OpenAI)(\s|$)') { return $true }
-  if (@('高','中','低','项目','最近','暂无聊天','置顶聊天','归档聊天') -contains $t) { return $true }
-  return $false
+function Parse-DocTurn($doc) {
+  if ($null -eq $doc) { return @{ key = ''; hasReply = $false; reply = '' } }
+  try {
+    $tp = $doc.GetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern)
+    $full = $tp.DocumentRange.GetText(-1)
+  } catch { return @{ key = ''; hasReply = $false; reply = '' } }
+  $um = [regex]::Matches($full, '(?m)^\s*(?:你说|You said)\s*[：:]\s*')
+  if ($um.Count -eq 0) { return @{ key = ''; hasReply = $false; reply = '' } }
+  $lastU = $um[$um.Count - 1]
+  $tail = $full.Substring($lastU.Index + $lastU.Length)
+  $am = [regex]::Matches($tail, '(?m)^\s*(?:ChatGPT|Codex)\s*(?:说|said)\s*[：:]\s*')
+  $userRaw = if ($am.Count -gt 0) { $tail.Substring(0, $am[0].Index) } else { $tail }
+  # User prompt text is before the user message copy button; keep its first line as the turn key.
+  $cm = [regex]::Match($userRaw, '(?m)^\s*(?:复制消息|Copy message)\s*$')
+  $userText = if ($cm.Success) { $userRaw.Substring(0, $cm.Index) } else { $userRaw }
+  $firstLine = (($userText.Trim() -split "`r?`n")[0]).Trim()
+  if ($firstLine.Length -gt 120) { $firstLine = $firstLine.Substring(0, 120) }
+  if ($am.Count -eq 0) { return @{ key = $firstLine; hasReply = $false; reply = '' } }
+  $lastA = $am[$am.Count - 1]
+  $block = $tail.Substring($lastA.Index + $lastA.Length)
+  # Assistant message ends before its copy/more-actions buttons.
+  $cut = [regex]::Match($block, '(?m)^\s*(?:复制|Copy|更多操作|More(?:\s+actions)?)\s*$')
+  if ($cut.Success) { $block = $block.Substring(0, $cut.Index) }
+  return @{ key = $firstLine; hasReply = $true; reply = $block.Trim() }
 }
-function Invoke-Texts($items) {
-  $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-  if ($null -eq $script:baseline) {
-    if ($items.Count -eq 0) { return }
-    $script:baseline = New-Object 'System.Collections.Generic.HashSet[string]'
-    foreach ($it in $items) { [void]$script:baseline.Add([string]$it.n) }
-    $marker = @($items | Where-Object { ([string]$_.n).Trim() -match '^(你说|You said)[：:]?$' }) | Select-Object -Last 1
-    if ($null -ne $marker) { $script:anchor = @{ x = [int]$marker.x; y = [int]$marker.y } }
-    Log-Msg ("baseline " + $script:baseline.Count + " texts")
+function Invoke-DocTurn($doc, [int64]$now) {
+  $turn = Parse-DocTurn $doc
+  if (-not $turn.key) { if ($script:lastTurnKey) { Reset-Reader }; return }
+  if (-not $script:lastTurnKey) {
+    $script:lastTurnKey = $turn.key; $script:replyStream = @{ pending = ''; emittedAny = $false; done = $false }; $script:lastGrow = $now
+    if ($turn.hasReply -and $turn.reply) {
+      # Already-completed reply present when the reader is enabled or when a page is re-entered: mark as seen, do not read history.
+      $script:answerText = $turn.reply; $script:turnDone = $true
+      Log-Msg ("skip existing reply chars=" + $turn.reply.Length)
+    } else {
+      $script:answerText = ''; $script:turnDone = $false
+      Log-Msg 'new turn active'
+    }
     return
   }
-  $marker = @($items | Where-Object { ([string]$_.n).Trim() -match '^(你说|You said)[：:]?$' }) | Select-Object -Last 1
-  if ($null -ne $marker) {
-    $na = @{ x = [int]$marker.x; y = [int]$marker.y }
-    $script:anchor = $na
+  if ($turn.key -ne $script:lastTurnKey) {
+    $script:lastTurnKey = $turn.key; $script:answerText = ''; $script:turnDone = $false; $script:lastGrow = $now
+    $script:replyStream = @{ pending = ''; emittedAny = $false; done = $false }
+    Log-Msg ("new user turn: " + $turn.key.Substring(0, [Math]::Min(30, $turn.key.Length)))
   }
-  $used = New-Object 'System.Collections.Generic.HashSet[int]'
-  foreach ($st in @($script:streams)) {
-    if ($st.done) { continue }
-    $foundIdx = -1
-    for ($i = 0; $i -lt $items.Count; $i++) {
-      if ($used.Contains($i)) { continue }
-      $n = [string]$items[$i].n; $txt = [string]$st.text
-      if ($n -eq $txt -or ($n.Length -gt $txt.Length -and $n.StartsWith($txt, [System.StringComparison]::Ordinal))) { $foundIdx = $i; break }
-    }
-    if ($foundIdx -ge 0) {
-      [void]$used.Add($foundIdx)
-      $n = [string]$items[$foundIdx].n; $txt = [string]$st.text
-      if ($n.Length -gt $txt.Length) {
-        $st.pending = [string]$st.pending + $n.Substring($txt.Length)
-        $st.text = $n; $st.lastGrow = $now; $st.missingSince = 0
-        Pump-Stream $st $false
-      }
-    } else { if (-not $st.missingSince) { $st.missingSince = $now } }
+  if ($script:turnDone) { return }
+  if (-not $turn.hasReply -or -not $turn.reply) { return }
+  $block = $turn.reply; $cur = [string]$script:answerText
+  if ($block -eq $cur) { return }
+  $suffix = ''
+  if ($block.StartsWith($cur, [System.StringComparison]::Ordinal)) { $suffix = $block.Substring($cur.Length) }
+  else {
+    $l = 0; $min = [Math]::Min($block.Length, $cur.Length)
+    while ($l -lt $min -and $block[$l] -eq $cur[$l]) { $l++ }
+    $suffix = $block.Substring($l)
   }
-  for ($i = 0; $i -lt $items.Count; $i++) {
-    if ($used.Contains($i)) { continue }
-    $it = $items[$i]; $n = [string]$it.n
-    if ($script:baseline.Contains($n)) { continue }
-    $isDone = $false
-    foreach ($f in $script:finished) { if ($f -eq $n -or $f.StartsWith($n, [System.StringComparison]::Ordinal) -or $n.StartsWith($f, [System.StringComparison]::Ordinal)) { $isDone = $true; break } }
-    if ($isDone) { continue }
-    if ($n.Length -lt 6 -or [int]$it.w -lt 40 -or [int]$it.h -lt 16) { continue }
-    if (Is-UiLabel $n) { continue }
-    if ($null -ne $script:anchor) {
-      if ([int]$it.y -ge $script:anchor.y -and [int]$it.y -lt ($script:anchor.y + 360) -and [int]$it.x -ge ($script:anchor.x - 365)) { continue }
-    }
-    $dup = $false
-    foreach ($st in $script:streams) { if (-not $st.done -and ($st.text -eq $n -or ([string]$st.text).StartsWith($n, [System.StringComparison]::Ordinal) -or $n.StartsWith([string]$st.text, [System.StringComparison]::Ordinal))) { $dup = $true; break } }
-    if ($dup) { continue }
-    $st = @{ text = $n; pending = $n; emittedAny = $false; lastGrow = $now; lastSeen = $now; missingSince = 0; done = $false; created = $now }
-    [void]$script:streams.Add($st)
-    Log-Msg ("new stream " + $n.Substring(0, [Math]::Min(38, $n.Length)))
-    Pump-Stream $st $false
+  $script:answerText = $block
+  if ($suffix) {
+    $script:replyStream.pending = [string]$script:replyStream.pending + $suffix
+    $script:lastGrow = $now
+    Pump-Stream $script:replyStream $false
   }
 }
 function Tick-Reader {
+  if ($script:turnDone -or -not $script:answerText) { return }
   $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-  foreach ($st in @($script:streams)) {
-    if ($st.done) { continue }
-    if ($st.missingSince -and ($now - $st.missingSince -gt 1800)) { Finish-Stream $st $true }
-    elseif (($now - $st.lastGrow -gt 1550) -and ([string]$st.pending).Trim()) { Pump-Stream $st $true }
-  }
+  if (([string]$script:replyStream.pending).Trim() -and ($now - $script:lastGrow -gt 1500)) { Pump-Stream $script:replyStream $true }
+  elseif ((-not ([string]$script:replyStream.pending).Trim()) -and ($now - $script:lastGrow -gt 4200)) { $script:replyStream.done = $true; $script:turnDone = $true; Log-Msg 'turn done' }
 }
 
 # Test/simulation path: feed chunks through the same sentence pump and neural player queue.
@@ -349,17 +342,7 @@ while ($true) {
         $docNow = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $docCond)
         $docName = if ($null -ne $docNow) { [string]$docNow.Current.Name } else { '' }
         if ($script:lastDocName -ne $docName) { $script:lastDocName = $docName; Reset-Reader; Log-Msg ('page changed: ' + $docName.Substring(0, [Math]::Min(34, $docName.Length))) }
-        $els = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $readCond)
-        $items = New-Object System.Collections.ArrayList
-        foreach ($e in $els) {
-          $n = $e.Current.Name; if ([string]::IsNullOrWhiteSpace($n)) { continue }
-          if (-not (Test-InTranscript $e)) { continue }
-          $b = $e.Current.BoundingRectangle; if ($b.Height -le 0) { continue }
-          if ($b.Left -gt ($target.X + 220) -and $b.Top -gt ($target.Y + 40) -and $b.Top -lt ($target.Y + $target.H - 40)) {
-            [void]$items.Add([pscustomobject]@{ n = $n; x = [int]$b.Left; y = [int]$b.Top; w = [int]$b.Width; h = [int]$b.Height })
-          }
-        }
-        Invoke-Texts $items
+        Invoke-DocTurn $docNow ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())
       } catch { Log-Msg ("uia poll err: " + $_.Exception.Message) }
     }
     Tick-Reader
